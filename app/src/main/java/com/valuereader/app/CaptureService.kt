@@ -23,6 +23,7 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicInteger
 
 class CaptureService : Service() {
 
@@ -42,7 +43,7 @@ class CaptureService : Service() {
                 capture()
             } catch (e: Exception) {
                 busy = false
-                tracker.status("خطأ: ${e.message}")
+                tracker.note("خطأ: ${e.message}")
             }
             handler.postDelayed(this, 1500)
         }
@@ -78,7 +79,7 @@ class CaptureService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null
         )
         running = true
-        tracker.status("بدأ الالتقاط…")
+        tracker.note("بدأ الالتقاط…")
         handler.postDelayed(tick, 1000)
         return START_NOT_STICKY
     }
@@ -116,40 +117,61 @@ class CaptureService : Service() {
         }
     }
 
+    private fun savePng(bmp: Bitmap, name: String) {
+        try {
+            FileOutputStream(File(filesDir, name)).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun guard(block: () -> Unit) {
+        try {
+            block()
+        } catch (e: Exception) {
+            tracker.note("خطأ في المعالجة: ${e.message}")
+        }
+    }
+
     private fun capture() {
         if (busy) return
         val full = grab()
         if (full == null) {
-            tracker.status("لا تصل صور من النظام بعد")
+            tracker.note("لا تصل صور من النظام بعد")
             return
         }
         tracker.frame()
         val sp = getSharedPreferences("cfg", MODE_PRIVATE)
-        val crop = Imaging.cropPct(
-            full,
-            sp.getInt("top", 20), sp.getInt("bottom", 40),
-            sp.getInt("left", 0), sp.getInt("right", 100)
+        val tableOn = Cfg.bool(sp, "tEnabled")
+        val stripLeft = Cfg.bool(sp, "newestLeft")
+        val tableLeft = Cfg.bool(sp, "tNewestLeft")
+        val stripCrop = Imaging.cropPct(
+            full, Cfg.int(sp, "top"), Cfg.int(sp, "bottom"), Cfg.int(sp, "left"), Cfg.int(sp, "right")
         )
-        full.recycle()
-        val newestLeft = sp.getBoolean("newestLeft", true)
-        val proc = Imaging.enhance(crop)
-        try {
-            FileOutputStream(File(filesDir, "last_crop.png")).use {
-                proc.compress(Bitmap.CompressFormat.PNG, 100, it)
-            }
-        } catch (_: Exception) {
+        val tableCrop = if (tableOn) {
+            Imaging.cropPct(
+                full, Cfg.int(sp, "tTop"), Cfg.int(sp, "tBottom"), Cfg.int(sp, "tLeft"), Cfg.int(sp, "tRight")
+            )
+        } else {
+            null
         }
+        full.recycle()
+        val procA = Imaging.enhance(stripCrop)
+        val procB = if (tableCrop != null) Imaging.enhance(tableCrop) else null
+        savePng(procA, "last_crop.png")
+        if (procB != null) savePng(procB, "last_crop2.png")
+
+        val jobs = AtomicInteger(if (procB != null) 2 else 1)
         busy = true
-        recognizer.process(InputImage.fromBitmap(proc, 0))
-            .addOnSuccessListener { text ->
-                try {
-                    tracker.onReading(Parser.parse(text, newestLeft))
-                } catch (e: Exception) {
-                    tracker.status("خطأ في المعالجة: ${e.message}")
-                }
-            }
-            .addOnFailureListener { tracker.status("فشل OCR: ${it.message}") }
-            .addOnCompleteListener { busy = false }
+        recognizer.process(InputImage.fromBitmap(procA, 0))
+            .addOnSuccessListener { text -> guard { tracker.onStrip(Parser.parse(text, stripLeft), tableOn) } }
+            .addOnFailureListener { tracker.note("فشل OCR للشريط: ${it.message}") }
+            .addOnCompleteListener { if (jobs.decrementAndGet() == 0) busy = false }
+        if (procB != null) {
+            recognizer.process(InputImage.fromBitmap(procB, 0))
+                .addOnSuccessListener { text -> guard { tracker.onTable(Parser.parse(text, tableLeft)) } }
+                .addOnFailureListener { tracker.note("فشل OCR للجدول: ${it.message}") }
+                .addOnCompleteListener { if (jobs.decrementAndGet() == 0) busy = false }
+        }
     }
 
     override fun onDestroy() {
