@@ -151,7 +151,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun exportExcel() {
+        private fun exportExcel() {
         val rows = Store(this).rows
         if (rows.isEmpty()) {
             Toast.makeText(this, "لا توجد قيم بعد", Toast.LENGTH_SHORT).show()
@@ -208,4 +208,12 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        ui.post(tick
+        ui.post(tick)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        ui.removeCallbacks(tick)
+        savePrefs()
+    }
+}
